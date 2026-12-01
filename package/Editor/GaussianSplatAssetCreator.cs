@@ -303,12 +303,7 @@ namespace GaussianSplatting.Editor
 
             string baseName = Path.GetFileNameWithoutExtension(FilePickerControl.PathToDisplayString(m_InputFile));
 
-            NativeHashMap<int, int> layerMap = new NativeHashMap<int, int>(4, Allocator.TempJob);
-            CalcLayers(&inputSplats, ref layerMap);
-
-            var kv = layerMap.GetKeyValueArrays(Allocator.Temp);
-            var layerData = kv.Keys.Zip(kv.Values, (k, v) => new int2(k, v));
-            kv.Dispose();
+            var layerData = GroupSplatsByLayer(inputSplats);
 
             EditorUtility.DisplayProgressBar(kProgressTitle, "Creating data objects", 0.7f);
             GaussianSplatAsset asset = ScriptableObject.CreateInstance<GaussianSplatAsset>();
@@ -338,14 +333,13 @@ namespace GaussianSplatting.Editor
             var inputSplatsLayered = new Dictionary<int, NativeArray<InputSplatData>>();
             var shIndicesLayered = new Dictionary<int, NativeArray<int>>();
             int start = 0;
-            foreach (var kvPair in layerMap)
+            foreach (var layer in layerData)
             {
-                Debug.Log($"Splitting into layer {kvPair.Key} from {start} to {start + kvPair.Value}");
-                inputSplatsLayered[kvPair.Key] = inputSplats.GetSubArray(start, kvPair.Value);
-                if (splatSHIndices.IsCreated) shIndicesLayered[kvPair.Key] = splatSHIndices.GetSubArray(start, kvPair.Value);
-                start += kvPair.Value;
+                Debug.Log($"Splitting into layer {layer.x} from {start} to {start + layer.y}");
+                inputSplatsLayered[layer.x] = inputSplats.GetSubArray(start, layer.y);
+                if (splatSHIndices.IsCreated) shIndicesLayered[layer.x] = splatSHIndices.GetSubArray(start, layer.y);
+                start += layer.y;
             }
-            layerMap.Dispose();
 
             EditorUtility.DisplayProgressBar(kProgressTitle, "Creating layers", 0.05f);
             foreach (var layerKV in inputSplatsLayered)
@@ -517,15 +511,42 @@ namespace GaussianSplatting.Editor
             return data;
         }
         
-        [BurstCompile]
-        static unsafe void CalcLayers(NativeArray<InputSplatData>* splats, ref NativeHashMap<int, int> layerData)
+        // Geometry refinement may append children after the last layer. Group whole
+        // records before SH clustering so every subsequent attribute uses the same order.
+        static int2[] GroupSplatsByLayer(NativeArray<InputSplatData> splats)
         {
-            foreach (var splat in *splats)
+            var counts = new SortedDictionary<int, int>();
+            bool sorted = true;
+            for (int i = 0; i < splats.Length; ++i)
             {
-                var layer = splat.layer;
-                layerData.TryGetValue(layer, out var count);
-                layerData[layer] = ++count;
+                int id = splats[i].layer;
+                counts.TryGetValue(id, out int count);
+                counts[id] = count + 1;
+                if (i > 0 && splats[i - 1].layer > id)
+                    sorted = false;
             }
+
+            var layers = counts.Select(pair => new int2(pair.Key, pair.Value)).ToArray();
+            if (sorted)
+                return layers;
+
+            var next = new Dictionary<int, int>();
+            int offset = 0;
+            foreach (var layer in layers)
+            {
+                next[layer.x] = offset;
+                offset += layer.y;
+            }
+            using var grouped = new NativeArray<InputSplatData>(splats.Length, Allocator.TempJob,
+                NativeArrayOptions.UninitializedMemory);
+            var target = grouped;
+            for (int i = 0; i < splats.Length; ++i)
+            {
+                var splat = splats[i];
+                target[next[splat.layer]++] = splat;
+            }
+            NativeArray<InputSplatData>.Copy(grouped, splats);
+            return layers;
         }
 
         [BurstCompile]
