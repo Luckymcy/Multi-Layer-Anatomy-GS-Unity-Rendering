@@ -1,6 +1,6 @@
 {
     "name": "GaussianSplatting.LUTTests",
-    "references": ["GaussianSplatting"],
+    "references": ["GaussianSplatting", "GaussianSplattingEditor", "Unity.Collections", "Unity.Mathematics"],
     "includePlatforms": ["Editor"],
     "optionalUnityReferences": ["TestAssemblies"]
 }

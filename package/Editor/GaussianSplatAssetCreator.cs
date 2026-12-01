@@ -303,12 +303,9 @@ namespace GaussianSplatting.Editor
 
             string baseName = Path.GetFileNameWithoutExtension(FilePickerControl.PathToDisplayString(m_InputFile));
 
-            NativeHashMap<int, int> layerMap = new NativeHashMap<int, int>(4, Allocator.TempJob);
-            CalcLayers(&inputSplats, ref layerMap);
-
-            var kv = layerMap.GetKeyValueArrays(Allocator.Temp);
-            var layerData = kv.Keys.Zip(kv.Values, (k, v) => new int2(k, v));
-            kv.Dispose();
+            // Group complete vertex records before SH clustering so every subsequent
+            // per-point buffer uses the same order, even for interleaved PLY layers.
+            var layerData = GroupSplatsByLayer(inputSplats);
 
             EditorUtility.DisplayProgressBar(kProgressTitle, "Creating data objects", 0.7f);
             GaussianSplatAsset asset = ScriptableObject.CreateInstance<GaussianSplatAsset>();
@@ -338,20 +335,19 @@ namespace GaussianSplatting.Editor
             var inputSplatsLayered = new Dictionary<int, NativeArray<InputSplatData>>();
             var shIndicesLayered = new Dictionary<int, NativeArray<int>>();
             int start = 0;
-            foreach (var kvPair in layerMap)
+            foreach (var layer in layerData)
             {
-                Debug.Log($"Splitting into layer {kvPair.Key} from {start} to {start + kvPair.Value}");
-                inputSplatsLayered[kvPair.Key] = inputSplats.GetSubArray(start, kvPair.Value);
-                if (splatSHIndices.IsCreated) shIndicesLayered[kvPair.Key] = splatSHIndices.GetSubArray(start, kvPair.Value);
-                start += kvPair.Value;
+                Debug.Log($"Splitting into layer {layer.x} from {start} to {start + layer.y}");
+                inputSplatsLayered[layer.x] = inputSplats.GetSubArray(start, layer.y);
+                if (splatSHIndices.IsCreated) shIndicesLayered[layer.x] = splatSHIndices.GetSubArray(start, layer.y);
+                start += layer.y;
             }
-            layerMap.Dispose();
 
             EditorUtility.DisplayProgressBar(kProgressTitle, "Creating layers", 0.05f);
-            foreach (var layerKV in inputSplatsLayered)
+            foreach (var layer in layerData)
             {
-                var activeLayer = layerKV.Key;
-                var splats = layerKV.Value;
+                var activeLayer = layer.x;
+                var splats = inputSplatsLayered[activeLayer];
                 shIndicesLayered.TryGetValue(activeLayer, out var shIndices);
 
                 EditorUtility.DisplayProgressBar(kProgressTitle, "Morton reordering", 0.1f);
@@ -517,15 +513,43 @@ namespace GaussianSplatting.Editor
             return data;
         }
         
-        [BurstCompile]
-        static unsafe void CalcLayers(NativeArray<InputSplatData>* splats, ref NativeHashMap<int, int> layerData)
+        // Stable grouping preserves each complete vertex, including RGB, SH and HU.
+        // The returned ranges are in ascending layer ID order, never hash-map order.
+        public static int2[] GroupSplatsByLayer(NativeArray<InputSplatData> splats)
         {
-            foreach (var splat in *splats)
+            var counts = new SortedDictionary<int, int>();
+            foreach (var splat in splats)
             {
-                var layer = splat.layer;
-                layerData.TryGetValue(layer, out var count);
-                layerData[layer] = ++count;
+                counts.TryGetValue(splat.layer, out int count);
+                counts[splat.layer] = count + 1;
             }
+
+            var layers = counts.Select(pair => new int2(pair.Key, pair.Value)).ToArray();
+            var next = new Dictionary<int, int>();
+            int start = 0;
+            foreach (var layer in layers)
+            {
+                next[layer.x] = start;
+                start += layer.y;
+            }
+
+            var grouped = new NativeArray<InputSplatData>(
+                splats.Length, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
+            try
+            {
+                foreach (var splat in splats)
+                {
+                    int destination = next[splat.layer];
+                    grouped[destination] = splat;
+                    next[splat.layer] = destination + 1;
+                }
+                NativeArray<InputSplatData>.Copy(grouped, splats);
+            }
+            finally
+            {
+                grouped.Dispose();
+            }
+            return layers;
         }
 
         [BurstCompile]
